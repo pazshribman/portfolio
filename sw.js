@@ -1,7 +1,7 @@
 /* Decrypts the site's files in the browser once the visitor has entered the password. */
 var DB = 'gate', ST = 'k';
 var base = new URL(self.registration.scope).pathname;
-var KEY = null, MAN = null, CACHE = new Map(), SIZE = 0, MAX = 160 * 1024 * 1024;
+var KEY = null, MAN = null, CACHE = new Map(), SIZE = 0, MAX = 320 * 1024 * 1024;
 
 function idb() { return new Promise(function (res, rej) { var r = indexedDB.open(DB, 1); r.onupgradeneeded = function () { r.result.createObjectStore(ST); }; r.onsuccess = function () { res(r.result); }; r.onerror = function () { rej(r.error); }; }); }
 function kget(k) { return idb().then(function (d) { return new Promise(function (res) { var q = d.transaction(ST).objectStore(ST).get(k); q.onsuccess = function () { res(q.result); }; q.onerror = function () { res(); }; }); }); }
@@ -20,6 +20,28 @@ function manifest(key) {
   return fetch(base + 'm.bin', { cache: 'no-cache' }).then(function (r) { return r.arrayBuffer(); }).then(function (b) {
     return dec(new Uint8Array(b).slice(16).buffer, key);
   }).then(function (p) { MAN = JSON.parse(new TextDecoder().decode(p)); return MAN; });
+}
+// Many videos ask for their file at the same moment, and a video asks for it in several pieces.
+// Each file is downloaded and decrypted once (the pieces wait for the same work), and only a few
+// files are downloaded at a time, so that none of them times out.
+var PENDING = new Map(), WAITING = [], ACTIVE = 0, LIMIT = 3;
+function slot() {
+  return new Promise(function (res) { if (ACTIVE < LIMIT) { ACTIVE++; res(); } else WAITING.push(res); });
+}
+function release() { var next = WAITING.shift(); if (next) next(); else ACTIVE--; }
+function load(ent, key) {
+  var item = CACHE.get(ent.id); if (item) return Promise.resolve(item);
+  var p = PENDING.get(ent.id); if (p) return p;
+  p = slot().then(function () {
+    return fetch(base + 'd/' + ent.id, { cache: 'no-cache' }).then(function (r) {
+      if (!r.ok) throw new Error('missing');
+      return r.arrayBuffer();
+    }).then(function (b) { return dec(b, key); }).then(function (buf) {
+      var it = { buf: buf, type: ent.type }; remember(ent.id, it); return it;
+    }).then(function (it) { release(); PENDING.delete(ent.id); return it; }, function (err) { release(); PENDING.delete(ent.id); throw err; });
+  });
+  PENDING.set(ent.id, p);
+  return p;
 }
 function remember(id, item) {
   CACHE.set(id, item); SIZE += item.buf.byteLength;
@@ -63,13 +85,7 @@ function handle(req, url) {
     if (!key) return fetch(req);
     return manifest(key).then(function (man) {
       var ent = man[rel]; if (!ent) return fetch(req);
-      var item = CACHE.get(ent.id), p;
-      if (item) p = Promise.resolve(item);
-      else p = fetch(base + 'd/' + ent.id, { cache: 'no-cache' }).then(function (r) {
-        if (!r.ok) throw new Error('missing');
-        return r.arrayBuffer();
-      }).then(function (b) { return dec(b, key); }).then(function (buf) { var it = { buf: buf, type: ent.type }; remember(ent.id, it); return it; });
-      return p.then(function (it) { return respond(req, it); });
+      return load(ent, key).then(function (it) { return respond(req, it); });
     });
   }).catch(function (err) {
     if (err && err.name === 'OperationError') { KEY = null; MAN = null; kset('jwk', undefined); }
